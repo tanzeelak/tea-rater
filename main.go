@@ -113,14 +113,7 @@ func main() {
 	r.HandleFunc("/drop-teas", handleDropTeas).Methods("POST")
 	r.HandleFunc("/seed-teas", handleSeedTeas).Methods("POST")
 
-	c := cors.New(cors.Options{
-		AllowedOrigins:   []string{"*"},
-		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE"},
-		AllowedHeaders:   []string{"Content-Type"},
-		AllowCredentials: true,
-	})
-
-	handler := c.Handler(r)
+	handler := withCORS(r)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -679,4 +672,13 @@ func handleSeedTeas(w http.ResponseWriter, r *http.Request) {
 		"message": "Sample teas have been seeded",
 		"teas":    teas,
 	})
+}
+
+func withCORS(h http.Handler) http.Handler {
+	return cors.New(cors.Options{
+		AllowedOrigins:   []string{"*"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE"},
+		AllowedHeaders:   []string{"Content-Type", "Authorization"},
+		AllowCredentials: true,
+	}).Handler(h)
 }
