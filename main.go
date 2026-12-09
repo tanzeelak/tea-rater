@@ -506,8 +506,26 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden: Admin access required", http.StatusForbidden)
 		return
 	}
-	// TODO: Statistics
-	return
+
+	stats := []DashboardUserStats{}
+	if err := db.Raw(`
+		SELECT u.id AS user_id, u.name, COUNT(r.id) AS ratings_count
+		FROM users u
+		LEFT JOIN tea_ratings r ON r.user_id = u.id
+		GROUP BY u.id, u.name
+		ORDER BY ratings_count DESC, u.name
+	`).Scan(&stats).Error; err != nil {
+		http.Error(w, "Failed to load dashboard", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(stats)
+}
+
+type DashboardUserStats struct {
+	UserID       uint   `json:"user_id"`
+	Name         string `json:"name"`
+	RatingsCount int64  `json:"ratings_count"`
 }
 
 // Handle retrieve user-specific ratings
