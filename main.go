@@ -432,11 +432,19 @@ func handleEdit(w http.ResponseWriter, r *http.Request) {
 
 // Handle deleting a rating
 func handleDelete(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	id := vars["id"]
+	ratingID, valid := parsePositiveID(mux.Vars(r)["id"])
+	if !valid {
+		http.Error(w, "Invalid rating ID", http.StatusBadRequest)
+		return
+	}
 
-	if err := db.Delete(&TeaRating{}, id).Error; err != nil {
+	result := db.Delete(&TeaRating{}, ratingID)
+	if result.Error != nil {
 		http.Error(w, "Failed to delete rating", http.StatusInternalServerError)
+		return
+	}
+	if result.RowsAffected == 0 {
+		http.Error(w, "Rating not found", http.StatusNotFound)
 		return
 	}
 
