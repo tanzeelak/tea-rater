@@ -469,7 +469,7 @@ func handleSummary(w http.ResponseWriter, r *http.Request) {
 		AVG(tr.roasted) as avg_roasted
 		FROM tea_ratings tr 
 		JOIN teas t ON tr.tea_id = t.id 
-		GROUP BY tr.tea_id`).
+		GROUP BY t.id, t.tea_name`).
 		Scan(&summaries)
 
 	json.NewEncoder(w).Encode(summaries)
