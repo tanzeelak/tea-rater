@@ -19,8 +19,8 @@ https://tea-rater-api-9687118a646c.herokuapp.com/
 
 Teas belong to a tasting independently of ratings. The server creates the tasting_teas table and backfills links from existing ratings on startup. The frontend requires this version of the backend to add or remove unrated teas.
 
-- GET /tastings returns each tasting with tea_ids (an empty array when there are no teas). The X-Tasting-Membership: true response header is exposed to browser clients, including when the list is empty.
-- POST /create-tasting accepts {"name":"...","tea_ids":[1,2]} to save a tasting and its initial teas together. tea_ids may be empty.
+- GET /tastings returns each tasting with tea_ids in ascending tea ID order (an empty array when there are no teas). The X-Tasting-Membership: true response header is exposed to browser clients, including when the list is empty.
+- POST /create-tasting accepts {"name":"...","tea_ids":[1,2]} to save a tasting and its initial teas together. tea_ids may be empty. Duplicate IDs are ignored, an unknown tea returns 404, and the response lists tea_ids in ascending order.
 - POST /tastings/{tastingId}/teas accepts {"tea_id":1} to add a tea without rating it.
 
 Deploy this backend before relying on the new frontend controls. Existing tastings that had no ratings start empty and can have teas added through the frontend.

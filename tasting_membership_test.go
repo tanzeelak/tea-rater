@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -34,15 +35,20 @@ func TestUnratedTastingMembership(t *testing.T) {
 	if err := tx.AutoMigrate(&Tea{}, &TeaTasting{}, &TeaRating{}, &User{}, &TastingTea{}); err != nil {
 		t.Fatal(err)
 	}
-	tea := Tea{TeaName: "Unrated", Source: fmt.Sprintf("membership-test-%d", time.Now().UnixNano())}
-	if err := tx.Create(&tea).Error; err != nil {
-		t.Fatal(err)
+	source := fmt.Sprintf("membership-test-%d", time.Now().UnixNano())
+	tea := Tea{TeaName: "Unrated", Source: source}
+	secondTea := Tea{TeaName: "Second unrated", Source: source}
+	for _, record := range []*Tea{&tea, &secondTea} {
+		if err := tx.Create(record).Error; err != nil {
+			t.Fatal(err)
+		}
 	}
 	router := mux.NewRouter()
 	router.HandleFunc("/create-tasting", handleCreateTasting).Methods("POST")
 	router.HandleFunc("/tastings", handleTastings).Methods("GET")
 	router.HandleFunc("/tastings/{tastingId}/teas", handleAddTeaToTasting).Methods("POST")
 	router.HandleFunc("/tastings/{tastingId}/teas/{teaId}", handleUnlinkTeaFromTasting).Methods("DELETE")
+	router.HandleFunc("/drop-teas", handleDropTeas).Methods("POST")
 	call := func(method, path string, body []byte, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		response := httptest.NewRecorder()
@@ -53,15 +59,18 @@ func TestUnratedTastingMembership(t *testing.T) {
 		return response
 	}
 	name := fmt.Sprintf("Unrated tasting %d", time.Now().UnixNano())
-	payload, _ := json.Marshal(map[string]interface{}{"name": name, "tea_ids": []uint{tea.ID}})
+	missing, _ := json.Marshal(map[string]interface{}{"name": name, "tea_ids": []uint{tea.ID, secondTea.ID + 1000000}})
+	call("POST", "/create-tasting", missing, http.StatusNotFound)
+	payload, _ := json.Marshal(map[string]interface{}{"name": name, "tea_ids": []uint{secondTea.ID, tea.ID, secondTea.ID}})
 	response := call("POST", "/create-tasting", payload, http.StatusCreated)
 	var created TeaTasting
 	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.ID == 0 || len(created.TeaIDs) != 1 || created.TeaIDs[0] != tea.ID {
+	if created.ID == 0 || !slices.Equal(created.TeaIDs, []uint{tea.ID, secondTea.ID}) {
 		t.Fatalf("unexpected created tasting: %+v", created)
 	}
+	call("POST", "/create-tasting", payload, http.StatusConflict)
 	checkLinks := func(want int) {
 		t.Helper()
 		response := call("GET", "/tastings", nil, http.StatusOK)
@@ -79,14 +88,17 @@ func TestUnratedTastingMembership(t *testing.T) {
 		}
 		t.Fatal("created tasting missing")
 	}
-	checkLinks(1)
+	checkLinks(2)
 	path := fmt.Sprintf("/tastings/%d/teas/%d", created.ID, tea.ID)
 	call("DELETE", path, nil, http.StatusOK)
-	checkLinks(0)
+	checkLinks(1)
 	addPath := fmt.Sprintf("/tastings/%d/teas", created.ID)
 	addPayload, _ := json.Marshal(map[string]uint{"tea_id": tea.ID})
 	call("POST", addPath, addPayload, http.StatusCreated)
-	checkLinks(1)
+	call("POST", addPath, addPayload, http.StatusCreated)
+	checkLinks(2)
 	call("DELETE", path, nil, http.StatusOK)
+	checkLinks(1)
+	call("POST", "/drop-teas", nil, http.StatusOK)
 	checkLinks(0)
 }

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -124,7 +125,7 @@ func main() {
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE"},
 		AllowedHeaders:   []string{"Content-Type"},
 		AllowCredentials: true,
-		ExposedHeaders:   []string{"X-Tasting-Membership"},
+		ExposedHeaders:   []string{headerTastingMembership},
 	})
 
 	handler := c.Handler(r)
@@ -210,7 +211,7 @@ func handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if rating.TastingID > 0 {
 		var tasting TeaTasting
 		if err := db.First(&tasting, rating.TastingID).Error; err != nil {
-			http.Error(w, "Tasting ID does not exist", http.StatusNotFound)
+			writeLookupError(w, err, "Tasting ID does not exist", msgCouldNotCheckTasting)
 			return
 		}
 	}
@@ -249,14 +250,14 @@ func handleTeas(w http.ResponseWriter, r *http.Request) {
 	// Get all teas that haven't been rated by this user
 	var teas []Tea
 	db.Raw(`
-SELECT t.* 
-FROM teas t 
-WHERE t.id NOT IN (
-SELECT tea_id 
-FROM tea_ratings 
-WHERE user_id = ?
-)
-`, userID).Scan(&teas)
+		SELECT t.* 
+		FROM teas t 
+		WHERE t.id NOT IN (
+			SELECT tea_id 
+			FROM tea_ratings 
+			WHERE user_id = ?
+		)
+	`, userID).Scan(&teas)
 
 	// Create response with display format
 	type TeaResponse struct {
@@ -331,30 +332,26 @@ func handleCreateTasting(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Tasting with this name already exists", http.StatusConflict)
 		return
 	}
-	unique := make(map[uint]bool)
+	unique := make(map[uint]bool, len(tasting.TeaIDs))
+	teaIDs := make([]uint, 0, len(tasting.TeaIDs))
 	for _, id := range tasting.TeaIDs {
-		if id == 0 {
-			http.Error(w, "Invalid tea ID", http.StatusBadRequest)
+		switch {
+		case id == 0:
+			http.Error(w, msgInvalidTeaID, http.StatusBadRequest)
 			return
-		}
-		if unique[id] {
+		case unique[id]:
 			continue
 		}
 		unique[id] = true
 		var tea Tea
 		if err := db.First(&tea, id).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				http.Error(w, "Tea not found", http.StatusNotFound)
-			} else {
-				http.Error(w, "Could not check tea", http.StatusInternalServerError)
-			}
+			writeLookupError(w, err, msgTeaNotFound, msgCouldNotCheckTea)
 			return
 		}
+		teaIDs = append(teaIDs, id)
 	}
-	tasting.TeaIDs = make([]uint, 0, len(unique))
-	for id := range unique {
-		tasting.TeaIDs = append(tasting.TeaIDs, id)
-	}
+	slices.Sort(teaIDs)
+	tasting.TeaIDs = teaIDs
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&tasting).Error; err != nil {
 			return err
@@ -369,22 +366,22 @@ func handleCreateTasting(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to create tasting", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(headerContentType, contentTypeJSON)
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(tasting)
 }
 
 // Return persistent tea membership even when a tasting has no ratings.
 func handleTastings(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Tasting-Membership", "true")
+	w.Header().Set(headerContentType, contentTypeJSON)
+	w.Header().Set(headerTastingMembership, "true")
 	var tastings []TeaTasting
 	if err := db.Find(&tastings).Error; err != nil {
 		http.Error(w, "Failed to fetch tastings", http.StatusInternalServerError)
 		return
 	}
 	var links []TastingTea
-	if err := db.Find(&links).Error; err != nil {
+	if err := db.Order(tastingTeaMembershipOrder).Find(&links).Error; err != nil {
 		http.Error(w, "Failed to fetch tasting teas", http.StatusInternalServerError)
 		return
 	}
@@ -420,12 +417,12 @@ func handleUnlinkTeaFromTasting(w http.ResponseWriter, r *http.Request) {
 	}
 	var membershipDeleted, ratingsDeleted int64
 	err := db.Transaction(func(tx *gorm.DB) error {
-		link := tx.Where("tasting_id = ? AND tea_id = ?", tastingID, teaID).Delete(&TastingTea{})
+		link := tx.Where(tastingTeaPairCondition, tastingID, teaID).Delete(&TastingTea{})
 		if link.Error != nil {
 			return link.Error
 		}
 		membershipDeleted = link.RowsAffected
-		ratings := tx.Where("tasting_id = ? AND tea_id = ?", tastingID, teaID).Delete(&TeaRating{})
+		ratings := tx.Where(tastingTeaPairCondition, tastingID, teaID).Delete(&TeaRating{})
 		if ratings.Error != nil {
 			return ratings.Error
 		}
@@ -435,15 +432,11 @@ func handleUnlinkTeaFromTasting(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		http.Error(w, "Tea is not linked to this tasting", http.StatusNotFound)
-		return
-	}
 	if err != nil {
-		http.Error(w, "Failed to unlink tea from tasting", http.StatusInternalServerError)
+		writeLookupError(w, err, "Tea is not linked to this tasting", "Failed to unlink tea from tasting")
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(headerContentType, contentTypeJSON)
 	json.NewEncoder(w).Encode(map[string]interface{}{"message": "Tea unlinked from tasting", "ratings_deleted": ratingsDeleted})
 }
 
@@ -545,17 +538,17 @@ type Summary struct {
 func handleSummary(w http.ResponseWriter, r *http.Request) {
 	var summaries []Summary
 	db.Raw(`SELECT 
-t.tea_name, 
-AVG(tr.rating) as avg_rating, 
-AVG(tr.umami) as avg_umami, 
-AVG(tr.astringency) as avg_astringency,
-AVG(tr.floral) as avg_floral,
-AVG(tr.vegetal) as avg_vegetal,
-AVG(tr.nutty) as avg_nutty,
-AVG(tr.roasted) as avg_roasted
-FROM tea_ratings tr 
-JOIN teas t ON tr.tea_id = t.id 
-GROUP BY tr.tea_id`).
+		t.tea_name, 
+		AVG(tr.rating) as avg_rating, 
+		AVG(tr.umami) as avg_umami, 
+		AVG(tr.astringency) as avg_astringency,
+		AVG(tr.floral) as avg_floral,
+		AVG(tr.vegetal) as avg_vegetal,
+		AVG(tr.nutty) as avg_nutty,
+		AVG(tr.roasted) as avg_roasted
+		FROM tea_ratings tr 
+		JOIN teas t ON tr.tea_id = t.id 
+		GROUP BY tr.tea_id`).
 		Scan(&summaries)
 
 	json.NewEncoder(w).Encode(summaries)
@@ -627,17 +620,17 @@ func cleanupDuplicateUsers() {
 	// First, get all users with duplicate names
 	var duplicateUsers []User
 	db.Raw(`
-WITH DuplicateNames AS (
-SELECT Name, MIN(ID) as MinID
-FROM users
-GROUP BY Name
-HAVING COUNT(*) > 1
-)
-SELECT u.*
-FROM users u
-JOIN DuplicateNames d ON u.Name = d.Name
-WHERE u.ID > d.MinID
-`).Scan(&duplicateUsers)
+		WITH DuplicateNames AS (
+			SELECT Name, MIN(ID) as MinID
+			FROM users
+			GROUP BY Name
+			HAVING COUNT(*) > 1
+		)
+		SELECT u.*
+		FROM users u
+		JOIN DuplicateNames d ON u.Name = d.Name
+		WHERE u.ID > d.MinID
+	`).Scan(&duplicateUsers)
 
 	// Delete the duplicates (keeping the first instance)
 	for _, user := range duplicateUsers {
@@ -704,28 +697,18 @@ func handleRegisterTea(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(tea)
 }
 
-// Handle dropping all teas and their ratings
+// Handle dropping all teas, their tasting membership and their ratings
 func handleDropTeas(w http.ResponseWriter, r *http.Request) {
-	// Begin transaction
-	tx := db.Begin()
-
-	// Delete all tea ratings first (due to foreign key constraints)
-	if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&TeaRating{}).Error; err != nil {
-		tx.Rollback()
-		http.Error(w, "Failed to delete tea ratings", http.StatusInternalServerError)
-		return
-	}
-
-	// Delete all teas
-	if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&Tea{}).Error; err != nil {
-		tx.Rollback()
+	err := db.Session(&gorm.Session{AllowGlobalUpdate: true}).Transaction(func(tx *gorm.DB) error {
+		for _, model := range []interface{}{&TeaRating{}, &TastingTea{}, &Tea{}} {
+			if err := tx.Delete(model).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		http.Error(w, "Failed to delete teas", http.StatusInternalServerError)
-		return
-	}
-
-	// Commit transaction
-	if err := tx.Commit().Error; err != nil {
-		http.Error(w, "Failed to commit transaction", http.StatusInternalServerError)
 		return
 	}
 
