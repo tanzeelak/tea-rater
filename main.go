@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -30,8 +31,9 @@ type User struct {
 }
 
 type TeaTasting struct {
-	ID   uint   `json:"id" gorm:"primaryKey"`
-	Name string `json:"name"`
+	ID     uint   `json:"id" gorm:"primaryKey"`
+	Name   string `json:"name"`
+	TeaIDs []uint `json:"tea_ids" gorm:"-"`
 }
 
 type TeaRating struct {
@@ -86,8 +88,12 @@ func main() {
 	sqlDB.SetMaxOpenConns(5)
 
 	// Run migrations
-	if err := db.AutoMigrate(&Tea{}, &TeaTasting{}, &TeaRating{}, &User{}); err != nil {
-		log.Printf("Migration warning: %v", err)
+	if err := db.AutoMigrate(&Tea{}, &TeaTasting{}, &TeaRating{}, &User{}, &TastingTea{}); err != nil {
+		log.Fatalf("Migration failed: %v", err)
+	}
+
+	if err := db.Exec("INSERT INTO tasting_teas (tasting_id, tea_id) SELECT DISTINCT r.tasting_id, r.tea_id FROM tea_ratings r JOIN tea_tastings t ON t.id = r.tasting_id JOIN teas tea ON tea.id = r.tea_id WHERE r.tasting_id > 0 ON CONFLICT DO NOTHING").Error; err != nil {
+		log.Fatalf("Tasting membership backfill failed: %v", err)
 	}
 
 	r := mux.NewRouter()
@@ -99,6 +105,7 @@ func main() {
 	r.HandleFunc("/register-user", handleRegisterUser).Methods("POST")
 	r.HandleFunc("/create-tasting", handleCreateTasting).Methods("POST")
 	r.HandleFunc("/tastings", handleTastings).Methods("GET")
+	r.HandleFunc("/tastings/{tastingId}/teas", handleAddTeaToTasting).Methods("POST")
 	r.HandleFunc("/tastings/{tastingId}/teas/{teaId}", handleUnlinkTeaFromTasting).Methods("DELETE")
 	r.HandleFunc("/teas/{id}", handleDeleteTea).Methods("DELETE")
 	r.HandleFunc("/ratings", handleRatings).Methods("GET")
@@ -118,6 +125,7 @@ func main() {
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE"},
 		AllowedHeaders:   []string{"Content-Type"},
 		AllowCredentials: true,
+		ExposedHeaders:   []string{headerTastingMembership},
 	})
 
 	handler := c.Handler(r)
@@ -200,7 +208,25 @@ func handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	db.Create(&rating)
+	if rating.TastingID > 0 {
+		var tasting TeaTasting
+		if err := db.First(&tasting, rating.TastingID).Error; err != nil {
+			writeLookupError(w, err, "Tasting ID does not exist", msgCouldNotCheckTasting)
+			return
+		}
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&rating).Error; err != nil {
+			return err
+		}
+		if rating.TastingID > 0 {
+			return linkTastingTea(tx, rating.TastingID, rating.TeaID)
+		}
+		return nil
+	}); err != nil {
+		http.Error(w, "Failed to save rating", http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(rating)
 }
@@ -289,46 +315,89 @@ func handleAllTeas(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
-// Handle creating a new tasting session
+// Create a tasting and its initial tea membership atomically.
 func handleCreateTasting(w http.ResponseWriter, r *http.Request) {
 	var tasting TeaTasting
 	if err := json.NewDecoder(r.Body).Decode(&tasting); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, "Invalid request", http.StatusBadRequest)
 		return
 	}
-
 	tasting.Name = strings.TrimSpace(tasting.Name)
 	if tasting.Name == "" {
 		http.Error(w, "Tasting name is required", http.StatusBadRequest)
 		return
 	}
-
-	// Check if tasting with same name already exists
-	var existingTasting TeaTasting
-	if err := db.Where("name = ?", tasting.Name).First(&existingTasting).Error; err == nil {
+	var existing TeaTasting
+	if err := db.Where("name = ?", tasting.Name).First(&existing).Error; err == nil {
 		http.Error(w, "Tasting with this name already exists", http.StatusConflict)
 		return
 	}
-
-	if err := db.Create(&tasting).Error; err != nil {
+	unique := make(map[uint]bool, len(tasting.TeaIDs))
+	teaIDs := make([]uint, 0, len(tasting.TeaIDs))
+	for _, id := range tasting.TeaIDs {
+		switch {
+		case id == 0:
+			http.Error(w, msgInvalidTeaID, http.StatusBadRequest)
+			return
+		case unique[id]:
+			continue
+		}
+		unique[id] = true
+		var tea Tea
+		if err := db.First(&tea, id).Error; err != nil {
+			writeLookupError(w, err, msgTeaNotFound, msgCouldNotCheckTea)
+			return
+		}
+		teaIDs = append(teaIDs, id)
+	}
+	slices.Sort(teaIDs)
+	tasting.TeaIDs = teaIDs
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&tasting).Error; err != nil {
+			return err
+		}
+		for _, id := range tasting.TeaIDs {
+			if err := linkTastingTea(tx, tasting.ID, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		http.Error(w, "Failed to create tasting", http.StatusInternalServerError)
 		return
 	}
-
+	w.Header().Set(headerContentType, contentTypeJSON)
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(tasting)
 }
 
-// Handle getting all tastings
+// Return persistent tea membership even when a tasting has no ratings.
 func handleTastings(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
+	w.Header().Set(headerContentType, contentTypeJSON)
+	w.Header().Set(headerTastingMembership, "true")
 	var tastings []TeaTasting
 	if err := db.Find(&tastings).Error; err != nil {
 		http.Error(w, "Failed to fetch tastings", http.StatusInternalServerError)
 		return
 	}
-
+	var links []TastingTea
+	if err := db.Order(tastingTeaMembershipOrder).Find(&links).Error; err != nil {
+		http.Error(w, "Failed to fetch tasting teas", http.StatusInternalServerError)
+		return
+	}
+	byID := make(map[uint]int, len(tastings))
+	for i := range tastings {
+		tastings[i].TeaIDs = []uint{}
+		byID[tastings[i].ID] = i
+	}
+	for _, link := range links {
+		if i, ok := byID[link.TastingID]; ok {
+			tastings[i].TeaIDs = append(tastings[i].TeaIDs, link.TeaID)
+		}
+	}
+	if tastings == nil {
+		tastings = []TeaTasting{}
+	}
 	json.NewEncoder(w).Encode(tastings)
 }
 
@@ -337,7 +406,7 @@ func parsePositiveID(value string) (uint, bool) {
 	return uint(id), err == nil && id > 0
 }
 
-// Unlink a tea from one tasting by deleting only the ratings for that pair.
+// Remove a tea's membership and all ratings for that tea in this tasting.
 func handleUnlinkTeaFromTasting(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	tastingID, validTasting := parsePositiveID(vars["tastingId"])
@@ -346,22 +415,29 @@ func handleUnlinkTeaFromTasting(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid tasting or tea ID", http.StatusBadRequest)
 		return
 	}
-
-	result := db.Where("tasting_id = ? AND tea_id = ?", tastingID, teaID).Delete(&TeaRating{})
-	if result.Error != nil {
-		http.Error(w, "Failed to unlink tea from tasting", http.StatusInternalServerError)
-		return
-	}
-	if result.RowsAffected == 0 {
-		http.Error(w, "Tea is not linked to this tasting", http.StatusNotFound)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"message":         "Tea unlinked from tasting",
-		"ratings_deleted": result.RowsAffected,
+	var membershipDeleted, ratingsDeleted int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		link := tx.Where(tastingTeaPairCondition, tastingID, teaID).Delete(&TastingTea{})
+		if link.Error != nil {
+			return link.Error
+		}
+		membershipDeleted = link.RowsAffected
+		ratings := tx.Where(tastingTeaPairCondition, tastingID, teaID).Delete(&TeaRating{})
+		if ratings.Error != nil {
+			return ratings.Error
+		}
+		ratingsDeleted = ratings.RowsAffected
+		if membershipDeleted == 0 && ratingsDeleted == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
 	})
+	if err != nil {
+		writeLookupError(w, err, "Tea is not linked to this tasting", "Failed to unlink tea from tasting")
+		return
+	}
+	w.Header().Set(headerContentType, contentTypeJSON)
+	json.NewEncoder(w).Encode(map[string]interface{}{"message": "Tea unlinked from tasting", "ratings_deleted": ratingsDeleted})
 }
 
 // Delete a tea and all of its ratings, across every tasting.
@@ -385,6 +461,9 @@ func handleDeleteTea(w http.ResponseWriter, r *http.Request) {
 		}
 		ratingsDeleted = result.RowsAffected
 
+		if err := tx.Where("tea_id = ?", teaID).Delete(&TastingTea{}).Error; err != nil {
+			return err
+		}
 		result = tx.Delete(&tea)
 		if result.Error != nil {
 			return result.Error
@@ -618,28 +697,18 @@ func handleRegisterTea(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(tea)
 }
 
-// Handle dropping all teas and their ratings
+// Handle dropping all teas, their tasting membership and their ratings
 func handleDropTeas(w http.ResponseWriter, r *http.Request) {
-	// Begin transaction
-	tx := db.Begin()
-
-	// Delete all tea ratings first (due to foreign key constraints)
-	if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&TeaRating{}).Error; err != nil {
-		tx.Rollback()
-		http.Error(w, "Failed to delete tea ratings", http.StatusInternalServerError)
-		return
-	}
-
-	// Delete all teas
-	if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&Tea{}).Error; err != nil {
-		tx.Rollback()
+	err := db.Session(&gorm.Session{AllowGlobalUpdate: true}).Transaction(func(tx *gorm.DB) error {
+		for _, model := range []interface{}{&TeaRating{}, &TastingTea{}, &Tea{}} {
+			if err := tx.Delete(model).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		http.Error(w, "Failed to delete teas", http.StatusInternalServerError)
-		return
-	}
-
-	// Commit transaction
-	if err := tx.Commit().Error; err != nil {
-		http.Error(w, "Failed to commit transaction", http.StatusInternalServerError)
 		return
 	}
 
