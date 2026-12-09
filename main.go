@@ -26,7 +26,7 @@ type Tea struct {
 
 type User struct {
 	ID   uint   `json:"id" gorm:"primaryKey"`
-	Name string `json:"name"`
+	Name string `json:"name" gorm:"uniqueIndex"`
 }
 
 type TeaTasting struct {
@@ -144,16 +144,18 @@ func handleRegisterUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user.Name = strings.ToLower(strings.TrimSpace(user.Name))
-
-	// Check if username already exists
-	var existingUser User
-	if err := db.Where("name = ?", user.Name).First(&existingUser).Error; err == nil {
-		http.Error(w, "Username already exists", http.StatusConflict)
+	if user.Name == "" {
+		http.Error(w, "Username is required", http.StatusBadRequest)
 		return
 	}
 
 	if err := db.Create(&user).Error; err != nil {
-		http.Error(w, "Failed to create user", http.StatusInternalServerError)
+		switch {
+		case errors.Is(err, gorm.ErrDuplicatedKey):
+			http.Error(w, "Username already exists", http.StatusConflict)
+		default:
+			http.Error(w, "Failed to create user", http.StatusInternalServerError)
+		}
 		return
 	}
 
@@ -534,37 +536,6 @@ func handleUserRatings(w http.ResponseWriter, r *http.Request) {
 func handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{"message": "Logged out successfully"})
-}
-
-// Clean up duplicate users
-func cleanupDuplicateUsers() {
-	// First, get all users with duplicate names
-	var duplicateUsers []User
-	db.Raw(`
-		WITH DuplicateNames AS (
-			SELECT Name, MIN(ID) as MinID
-			FROM users
-			GROUP BY Name
-			HAVING COUNT(*) > 1
-		)
-		SELECT u.*
-		FROM users u
-		JOIN DuplicateNames d ON u.Name = d.Name
-		WHERE u.ID > d.MinID
-	`).Scan(&duplicateUsers)
-
-	// Delete the duplicates (keeping the first instance)
-	for _, user := range duplicateUsers {
-		// Update ratings to point to the first instance of this user
-		var firstUser User
-		db.Where("name = ?", user.Name).Order("id asc").First(&firstUser)
-
-		// Update any ratings from the duplicate user to point to the first instance
-		db.Model(&TeaRating{}).Where("user_id = ?", user.ID).Update("user_id", firstUser.ID)
-
-		// Delete the duplicate user
-		db.Unscoped().Delete(&user)
-	}
 }
 
 // Handle get user info
