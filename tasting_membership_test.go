@@ -48,7 +48,6 @@ func TestUnratedTastingMembership(t *testing.T) {
 	router.HandleFunc("/tastings", handleTastings).Methods("GET")
 	router.HandleFunc("/tastings/{tastingId}/teas", handleAddTeaToTasting).Methods("POST")
 	router.HandleFunc("/tastings/{tastingId}/teas/{teaId}", handleUnlinkTeaFromTasting).Methods("DELETE")
-	router.HandleFunc("/drop-teas", handleDropTeas).Methods("POST")
 	call := func(method, path string, body []byte, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		response := httptest.NewRecorder()
@@ -99,6 +98,4 @@ func TestUnratedTastingMembership(t *testing.T) {
 	checkLinks(2)
 	call("DELETE", path, nil, http.StatusOK)
 	checkLinks(1)
-	call("POST", "/drop-teas", nil, http.StatusOK)
-	checkLinks(0)
 }

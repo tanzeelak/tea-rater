@@ -117,8 +117,6 @@ func main() {
 	r.HandleFunc("/logout", handleLogout).Methods("POST")
 	r.HandleFunc("/user-ratings/{userId}", handleUserRatings).Methods("GET")
 	r.HandleFunc("/user/{userId}", handleGetUser).Methods("GET")
-	r.HandleFunc("/drop-teas", handleDropTeas).Methods("POST")
-	r.HandleFunc("/seed-teas", handleSeedTeas).Methods("POST")
 
 	c := cors.New(cors.Options{
 		AllowedOrigins:   []string{"*"},
@@ -695,57 +693,4 @@ func handleRegisterTea(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(tea)
-}
-
-// Handle dropping all teas, their tasting membership and their ratings
-func handleDropTeas(w http.ResponseWriter, r *http.Request) {
-	err := db.Session(&gorm.Session{AllowGlobalUpdate: true}).Transaction(func(tx *gorm.DB) error {
-		for _, model := range []interface{}{&TeaRating{}, &TastingTea{}, &Tea{}} {
-			if err := tx.Delete(model).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		http.Error(w, "Failed to delete teas", http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"message": "All teas and ratings have been deleted"})
-}
-
-// Handle seeding sample teas
-func handleSeedTeas(w http.ResponseWriter, r *http.Request) {
-	teas := []Tea{
-		{TeaName: "Dragonwell", Provider: "Clovis"},
-		{TeaName: "Yun Wu", Provider: "Tanzeela"},
-		{TeaName: "Laoshan", Provider: "Itsi"},
-		{TeaName: "Kamairicha", Provider: "Tanzeela"},
-		{TeaName: "Paksong Stardust", Provider: "Tanzeela"},
-		{TeaName: "Spring Maofeng", Provider: "Tanzeela"},
-	}
-
-	// Begin transaction
-	tx := db.Begin()
-
-	// Create all teas
-	if err := tx.Create(&teas).Error; err != nil {
-		tx.Rollback()
-		http.Error(w, "Failed to seed teas", http.StatusInternalServerError)
-		return
-	}
-
-	// Commit transaction
-	if err := tx.Commit().Error; err != nil {
-		http.Error(w, "Failed to commit transaction", http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"message": "Sample teas have been seeded",
-		"teas":    teas,
-	})
 }
