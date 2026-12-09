@@ -412,11 +412,14 @@ func handleDeleteTea(w http.ResponseWriter, r *http.Request) {
 
 // Handle editing existing ratings
 func handleEdit(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	id := vars["id"]
+	ratingID, valid := parsePositiveID(mux.Vars(r)["id"])
+	if !valid {
+		http.Error(w, "Invalid rating ID", http.StatusBadRequest)
+		return
+	}
 
 	var rating TeaRating
-	if err := db.First(&rating, id).Error; err != nil {
+	if err := db.First(&rating, ratingID).Error; err != nil {
 		http.Error(w, "Rating not found", http.StatusNotFound)
 		return
 	}
@@ -425,7 +428,12 @@ func handleEdit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	db.Save(&rating)
+	// The URL names the rating. An "id" in the body must not redirect the save to another row.
+	rating.ID = ratingID
+	if err := db.Save(&rating).Error; err != nil {
+		http.Error(w, "Failed to save rating", http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(rating)
 }
