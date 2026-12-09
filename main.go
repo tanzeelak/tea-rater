@@ -32,7 +32,7 @@ type User struct {
 
 type TeaTasting struct {
 	ID     uint   `json:"id" gorm:"primaryKey"`
-	Name   string `json:"name"`
+	Name   string `json:"name" gorm:"uniqueIndex"`
 	TeaIDs []uint `json:"tea_ids" gorm:"-"`
 }
 
@@ -327,11 +327,6 @@ func handleCreateTasting(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Tasting name is required", http.StatusBadRequest)
 		return
 	}
-	var existing TeaTasting
-	if err := db.Where("name = ?", tasting.Name).First(&existing).Error; err == nil {
-		http.Error(w, "Tasting with this name already exists", http.StatusConflict)
-		return
-	}
 	unique := make(map[uint]bool, len(tasting.TeaIDs))
 	teaIDs := make([]uint, 0, len(tasting.TeaIDs))
 	for _, id := range tasting.TeaIDs {
@@ -363,7 +358,12 @@ func handleCreateTasting(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}); err != nil {
-		http.Error(w, "Failed to create tasting", http.StatusInternalServerError)
+		switch {
+		case errors.Is(err, gorm.ErrDuplicatedKey):
+			http.Error(w, "Tasting with this name already exists", http.StatusConflict)
+		default:
+			http.Error(w, "Failed to create tasting", http.StatusInternalServerError)
+		}
 		return
 	}
 	w.Header().Set(headerContentType, contentTypeJSON)
