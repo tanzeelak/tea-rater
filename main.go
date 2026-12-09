@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/joho/godotenv"
@@ -34,6 +35,8 @@ type TeaTasting struct {
 	ID     uint   `json:"id" gorm:"primaryKey"`
 	Name   string `json:"name"`
 	TeaIDs []uint `json:"tea_ids" gorm:"-"`
+	// Tastings created before this column existed have no recorded date, so they stay null.
+	CreatedAt *time.Time `json:"created_at" gorm:"autoCreateTime"`
 }
 
 type TeaRating struct {
