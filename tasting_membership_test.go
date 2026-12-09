@@ -21,7 +21,7 @@ func TestUnratedTastingMembership(t *testing.T) {
 	if dsn == "" {
 		t.Skip("DATABASE_URL is required")
 	}
-	connection, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	connection, err := gorm.Open(postgres.Open(dsn), &gorm.Config{TranslateError: true})
 	if err != nil {
 		t.Fatal(err)
 	}
