@@ -51,6 +51,8 @@ type TeaRating struct {
 
 var db *gorm.DB
 
+const msgFailedToFetchTeas = "Failed to fetch teas"
+
 func init() {
 	// Load .env file if it exists
 	if err := godotenv.Load(); err != nil {
@@ -215,15 +217,15 @@ func handleRatings(w http.ResponseWriter, r *http.Request) {
 // Handle retrieve teas
 func handleTeas(w http.ResponseWriter, r *http.Request) {
 	// Get user ID from query parameter
-	userID := r.URL.Query().Get("user_id")
-	if userID == "" {
-		http.Error(w, "user_id is required", http.StatusBadRequest)
+	userID, valid := parsePositiveID(r.URL.Query().Get("user_id"))
+	if !valid {
+		http.Error(w, "user_id must be a positive integer", http.StatusBadRequest)
 		return
 	}
 
 	// Get all teas that haven't been rated by this user
 	var teas []Tea
-	db.Raw(`
+	if err := db.Raw(`
 		SELECT t.* 
 		FROM teas t 
 		WHERE t.id NOT IN (
@@ -231,7 +233,10 @@ func handleTeas(w http.ResponseWriter, r *http.Request) {
 			FROM tea_ratings 
 			WHERE user_id = ?
 		)
-	`, userID).Scan(&teas)
+	`, userID).Scan(&teas).Error; err != nil {
+		http.Error(w, msgFailedToFetchTeas, http.StatusInternalServerError)
+		return
+	}
 
 	// Create response with display format
 	type TeaResponse struct {
@@ -242,7 +247,7 @@ func handleTeas(w http.ResponseWriter, r *http.Request) {
 		Display  string `json:"display"`
 	}
 
-	var response []TeaResponse
+	response := []TeaResponse{}
 	for _, tea := range teas {
 		displayStr := tea.TeaName
 		if tea.Source != "" {
@@ -261,7 +266,10 @@ func handleTeas(w http.ResponseWriter, r *http.Request) {
 
 func handleAllTeas(w http.ResponseWriter, r *http.Request) {
 	var teas []Tea
-	db.Find(&teas)
+	if err := db.Find(&teas).Error; err != nil {
+		http.Error(w, msgFailedToFetchTeas, http.StatusInternalServerError)
+		return
+	}
 
 	// Create response with display format
 	type TeaResponse struct {
@@ -272,7 +280,7 @@ func handleAllTeas(w http.ResponseWriter, r *http.Request) {
 		Display  string `json:"display"`
 	}
 
-	var response []TeaResponse
+	response := []TeaResponse{}
 	for _, tea := range teas {
 		displayStr := tea.TeaName
 		if tea.Source != "" {
